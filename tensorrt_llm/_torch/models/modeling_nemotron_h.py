@@ -673,15 +673,13 @@ class NemotronHModel(DecoderModel):
         self.prefill_cuda_graph_token_buckets = sorted(
             prefill_cuda_graph_token_buckets
         ) if prefill_cuda_graph_token_buckets else None
-        # Per-instance graph cache keyed by ``(token_count, dtype)``. All
-        # entries share a single ``graph_pool_handle`` so captures at
-        # different bucket sizes don't fragment the PyTorch caching
-        # allocator.
-        self._cg_layers_cache: Dict[Tuple[int, str],
+        # Per-instance graph cache keyed by
+        # ``(bucket_tokens, dtype, num_contexts)``. Each entry holds the
+        # captured graph plus its static input/output buffers.
+        self._cg_layers_cache: Dict[Tuple[int, str, int],
                                     Tuple[torch.cuda.CUDAGraph, torch.Tensor,
                                           torch.Tensor, torch.Tensor,
                                           torch.Tensor]] = {}
-        self._cg_layers_pool_handle = None
 
         self.use_custom_cublas_mm = get_sm_version() == 121
 
@@ -748,6 +746,174 @@ class NemotronHModel(DecoderModel):
                 strategy=model_config.allreduce_strategy,
             )
 
+    def _run_layer_stack(self, position_ids, hidden_states, residual,
+                         attn_metadata, spec_metadata, lora_params,
+                         mamba_metadata):
+        """Eager pass over ``self.layers[:num_hidden_layers]``.
+
+        Used as the inner loop of both the eager prefill path and the CUDA
+        graph capture path so the two stay in lockstep.
+        """
+        for layer in self.layers[:self.num_hidden_layers]:
+            hidden_states, residual = layer(
+                position_ids,
+                hidden_states,
+                residual=residual,
+                attn_metadata=attn_metadata,
+                spec_metadata=spec_metadata,
+                lora_params=lora_params,
+                mamba_metadata=mamba_metadata,
+            )
+        return hidden_states, residual
+
+    def _select_prefill_bucket(self, actual_tokens: int) -> Optional[int]:
+        """Pick the smallest configured bucket >= ``actual_tokens``.
+
+        Returns ``None`` to disable bucketing (caller falls back to a
+        shape-keyed cache with no padding) when no bucket list was passed
+        or the input exceeds every bucket.
+        """
+        buckets = self.prefill_cuda_graph_token_buckets
+        if not buckets:
+            return None
+        for b in buckets:
+            if b >= actual_tokens:
+                return b
+        return None
+
+    def _capture_or_replay_layers(
+        self,
+        position_ids: torch.IntTensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        spec_metadata: Optional[SpecMetadata],
+        lora_params: Optional[dict],
+        mamba_metadata,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run the layer stack under a CUDA graph for prefill batches.
+
+        Captures one graph per ``(token_count, dtype)`` key. When
+        ``prefill_cuda_graph_token_buckets`` is configured, ``token_count``
+        is the smallest bucket that fits the actual input; the hidden /
+        residual / position tensors are right-padded with zeros (and a
+        monotone position extension) up to the bucket size before replay
+        and the output is sliced back to the actual length on the way out.
+
+        ``attn_metadata.seq_lens`` keeps its actual (un-padded) values so
+        the captured attention and Mamba kernels only touch real positions
+        across replays. ``attn_metadata.is_cuda_graph`` is forced True so
+        the TRTLLM attention backend takes the in-place buffer update path
+        and the captured kernels keep reading from stable GPU addresses.
+        """
+        actual_tokens = hidden_states.shape[0]
+        bucket_tokens = self._select_prefill_bucket(actual_tokens)
+        if bucket_tokens is None:
+            if self.prefill_cuda_graph_token_buckets is not None:
+                # User configured buckets but this input exceeds every
+                # bucket. Capturing at the actual size would allocate a
+                # huge static buffer (e.g. for the autotuner's
+                # max_num_tokens warmup pass) and likely OOM or stall;
+                # eager fallback is the safe choice.
+                return self._run_layer_stack(position_ids, hidden_states,
+                                             residual, attn_metadata,
+                                             spec_metadata, lora_params,
+                                             mamba_metadata)
+            # No buckets configured: shape-keyed cache with no padding.
+            # The captured graph is only valid for inputs whose token
+            # count matches exactly.
+            bucket_tokens = actual_tokens
+
+        # Cache key includes num_contexts so prefill and decode batches
+        # (with the same hidden_states shape but different metadata) don't
+        # share an entry.
+        key = (bucket_tokens, str(hidden_states.dtype),
+               int(getattr(attn_metadata, "num_contexts", 0)))
+        entry = self._cg_layers_cache.get(key)
+
+        if entry is None:
+            # Build static buffers at bucket size. The bucket >= actual
+            # invariant lets us pad on top of the actual tensor; if no
+            # padding is needed they're empty_like.
+            if bucket_tokens == actual_tokens:
+                static_h_in = torch.empty_like(hidden_states)
+                static_r_in = torch.empty_like(residual)
+                static_h_in.copy_(hidden_states)
+                static_r_in.copy_(residual)
+                static_pos = position_ids
+            else:
+                hidden_dim = hidden_states.shape[-1]
+                static_h_in = torch.zeros((bucket_tokens, hidden_dim),
+                                          dtype=hidden_states.dtype,
+                                          device=hidden_states.device)
+                static_r_in = torch.zeros_like(static_h_in)
+                static_h_in[:actual_tokens].copy_(hidden_states)
+                static_r_in[:actual_tokens].copy_(residual)
+                if position_ids is not None:
+                    last_pos = (int(position_ids.flatten()[-1].item())
+                                if actual_tokens > 0 else 0)
+                    pad_pos = torch.arange(
+                        last_pos + 1,
+                        last_pos + 1 + (bucket_tokens - actual_tokens),
+                        dtype=position_ids.dtype,
+                        device=position_ids.device,
+                    )
+                    static_pos = torch.cat([position_ids.flatten(), pad_pos],
+                                           dim=0).reshape(1, -1)
+                else:
+                    static_pos = None
+
+            # Two eager warmup passes settle lazy state (autotuner picks,
+            # FMHA TMA descriptors, any kernel JIT) so the capture pass
+            # only records the steady-state kernels.
+            warmup_h = static_h_in
+            warmup_r = static_r_in
+            for _ in range(2):
+                _, _ = self._run_layer_stack(static_pos, warmup_h, warmup_r,
+                                             attn_metadata, spec_metadata,
+                                             lora_params, mamba_metadata)
+            torch.cuda.synchronize()
+
+            static_h_out = torch.empty_like(static_h_in)
+            static_r_out = torch.empty_like(static_r_in)
+
+            # Capture on a side stream so we don't disturb the default
+            # stream that's also used by the existing decode CG runner.
+            side_stream = torch.cuda.Stream()
+            side_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side_stream):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    h, r = self._run_layer_stack(static_pos, static_h_in,
+                                                 static_r_in, attn_metadata,
+                                                 spec_metadata, lora_params,
+                                                 mamba_metadata)
+                    static_h_out.copy_(h)
+                    static_r_out.copy_(r)
+            torch.cuda.current_stream().wait_stream(side_stream)
+            torch.cuda.synchronize()
+
+            entry = (graph, static_h_in, static_r_in, static_h_out,
+                     static_r_out)
+            self._cg_layers_cache[key] = entry
+            logger.debug(
+                "NemotronHModel: captured prefill layer-loop graph for "
+                "bucket=%d dtype=%s num_contexts=%d (actual_tokens=%d)",
+                bucket_tokens, str(hidden_states.dtype), key[2], actual_tokens)
+
+        graph, static_h_in, static_r_in, static_h_out, static_r_out = entry
+
+        # Stage the current input into the static buffers; padded tail
+        # (if any) keeps its previous value but kernels ignore it via
+        # attn_metadata.seq_lens.
+        static_h_in[:actual_tokens].copy_(hidden_states)
+        static_r_in[:actual_tokens].copy_(residual)
+        graph.replay()
+        # Slice + clone so the next replay's static_h_out doesn't clobber
+        # the caller's tensor.
+        return (static_h_out[:actual_tokens].clone(),
+                static_r_out[:actual_tokens].clone())
+
     def forward(
         self,
         attn_metadata: AttentionMetadata,
@@ -770,16 +936,30 @@ class NemotronHModel(DecoderModel):
 
         hidden_states = inputs_embeds
         residual = torch.zeros_like(hidden_states)
-        for layer in self.layers[:self.num_hidden_layers]:
-            hidden_states, residual = layer(
-                position_ids,
-                hidden_states,
+        # Gate the CUDA graph path on prefill batches only; decode keeps
+        # using the existing pyexecutor cuda_graph_runner.
+        if (self.enable_cuda_graph_prefill
+                and getattr(attn_metadata, "num_contexts", 0) > 0):
+            hidden_states, residual = self._capture_or_replay_layers(
+                position_ids=position_ids,
+                hidden_states=hidden_states,
                 residual=residual,
                 attn_metadata=attn_metadata,
                 spec_metadata=spec_metadata,
                 lora_params=lora_params,
                 mamba_metadata=mamba_metadata,
             )
+        else:
+            for layer in self.layers[:self.num_hidden_layers]:
+                hidden_states, residual = layer(
+                    position_ids,
+                    hidden_states,
+                    residual=residual,
+                    attn_metadata=attn_metadata,
+                    spec_metadata=spec_metadata,
+                    lora_params=lora_params,
+                    mamba_metadata=mamba_metadata,
+                )
 
         if self.fuse_allreduce_norm:
             hidden_states, _ = self.final_allreduce(
