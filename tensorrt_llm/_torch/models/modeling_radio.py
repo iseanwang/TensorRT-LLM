@@ -653,9 +653,19 @@ class VisionTransformer(nn.Module):
         self.config = model_config.pretrained_config
         self.config.num_key_value_heads = num_heads
         # Enable CUDA graph capture of the transformer block stack. The
-        # capture/replay path is implemented in ``_cg_blocks_forward`` and
-        # dispatched from ``forward_features`` when this flag is set.
+        # capture/replay path is implemented in
+        # ``_capture_or_replay_blocks`` and dispatched from
+        # ``forward_features`` when this flag is set.
         self.enable_cuda_graph = enable_cuda_graph
+        # Per-instance graph cache keyed by ``(tuple(shape), str(dtype))``.
+        # All entries share a single ``graph_pool_handle`` so that captures
+        # at different shapes don't fragment the PyTorch caching allocator
+        # into many private pools (which would hurt subsequent allocations
+        # made by TRT-LLM's decode graph runner).
+        self._cg_blocks_cache: Dict[Tuple[Tuple[int, ...], str],
+                                    Tuple[torch.cuda.CUDAGraph, torch.Tensor,
+                                          torch.Tensor]] = {}
+        self._cg_pool_handle = None
 
         self.num_classes = num_classes
         self.global_pool = global_pool
@@ -799,6 +809,80 @@ class VisionTransformer(nn.Module):
         attn_metadata.prepare()
         return attn_metadata
 
+    def _capture_or_replay_blocks(
+            self, x: torch.Tensor,
+            attn_metadata: AttentionMetadata) -> torch.Tensor:
+        """Run the transformer block stack under a CUDA graph.
+
+        On the first call per ``(shape, dtype)`` key, this method:
+          1. Runs two eager warmup passes to populate lazy state (autotuner
+             selection, FMHA TMA descriptor population, any kernel JIT).
+             Without warmup the capture pass would record those one-shot
+             actions and replays at other problem sizes would fail.
+          2. Allocates static input/output tensors that the captured graph
+             binds to. Every subsequent replay must reuse the same buffers.
+          3. Captures the block-loop into a ``torch.cuda.CUDAGraph`` using
+             a single shared pool handle. All ``(shape, dtype)`` entries
+             share one pool to avoid fragmenting the PyTorch caching
+             allocator across many private pools.
+
+        On subsequent cache hits, the method copies the input into the
+        static input buffer, replays the graph, and returns a clone of the
+        static output so the caller doesn't see the next replay overwrite
+        it.
+
+        Args:
+            x: Flattened input tokens, shape ``(total_tokens, hidden_dim)``.
+            attn_metadata: Attention metadata already prepared by
+                ``prepare_attn_metadata``.
+
+        Returns:
+            The transformer block stack output, same shape as ``x``.
+        """
+        if self._cg_pool_handle is None:
+            self._cg_pool_handle = torch.cuda.graph_pool_handle()
+            logger.debug("VisionTransformer: created shared CUDA graph pool %r",
+                         self._cg_pool_handle)
+
+        key = (tuple(x.shape), str(x.dtype))
+        entry = self._cg_blocks_cache.get(key)
+        if entry is None:
+            # 1) Warmup: two eager passes to settle lazy state.
+            tmp = x
+            for _ in range(2):
+                tmp = x
+                for block in self.blocks:
+                    tmp = block(tmp, attn_metadata=attn_metadata)
+            torch.cuda.synchronize()
+
+            # 2) Static buffers. The capture binds these pointer addresses
+            #    into the graph, so they must outlive every replay.
+            static_in = torch.empty_like(x)
+            static_in.copy_(x)
+            static_out = torch.empty_like(tmp)
+
+            # 3) Capture on the default stream with the shared pool handle.
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._cg_pool_handle):
+                t = static_in
+                for block in self.blocks:
+                    t = block(t, attn_metadata=attn_metadata)
+                static_out.copy_(t)
+            torch.cuda.synchronize()
+
+            entry = (graph, static_in, static_out)
+            self._cg_blocks_cache[key] = entry
+            logger.debug(
+                "VisionTransformer: captured CUDA graph for shape=%s dtype=%s",
+                key[0], key[1])
+
+        graph, static_in, static_out = entry
+        static_in.copy_(x)
+        graph.replay()
+        # Clone the static output so the caller's value doesn't get
+        # overwritten by the next replay's static_out.copy_(t).
+        return static_out.clone()
+
     def forward_features(self,
                          x: torch.Tensor,
                          image_sizes: Optional[List[Tuple[int, int]]] = None,
@@ -842,8 +926,11 @@ class VisionTransformer(nn.Module):
         hidden_size = x.shape[-1]
         # Need flatten batch/seq_len for trtllm attention.
         x = x.reshape(-1, hidden_size)
-        for block in self.blocks:
-            x = block(x, attn_metadata=attn_metadata)
+        if self.enable_cuda_graph:
+            x = self._capture_or_replay_blocks(x, attn_metadata)
+        else:
+            for block in self.blocks:
+                x = block(x, attn_metadata=attn_metadata)
 
         # Reshape back from flattened.
         if packed_batch_size is not None:
