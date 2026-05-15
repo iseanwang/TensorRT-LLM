@@ -774,6 +774,14 @@ class VisionTransformer(nn.Module):
         To simplify the usage of the model, this function aims to fill the metadata for Attention
         Call this function before forward pass
         """
+        # When running under CUDA graph capture/replay, mark the metadata as
+        # CG-managed so the TRTLLM attention backend takes the in-place
+        # ``.copy_()`` path for ``seq_lens_cuda`` / ``kv_lens_cuda`` instead of
+        # allocating fresh buffers each call. Without this, the captured
+        # graph baked the address of a one-shot allocation and crashed on
+        # subsequent replays with "misaligned address".
+        if self.enable_cuda_graph:
+            attn_metadata.is_cuda_graph = True
         prompt_lens = seq_lengths
         seq_lens = torch.tensor(seq_lengths,
                                 dtype=torch.int32,
