@@ -24,6 +24,7 @@ from tensorrt_llm._torch.models import modeling_utils
 from tensorrt_llm._torch.modules import attention as trtllm_attention
 from tensorrt_llm._torch.modules import mlp as trtllm_mlp
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 InputDimT = Union[int, Tuple[int, int]]
@@ -590,6 +591,7 @@ class VisionTransformer(nn.Module):
         cpe_max_size: Optional[int] = None,
         special_args: Optional[dict] = None,
         model_config: model_config_lib.ModelConfig[PretrainedConfig] = None,
+        enable_cuda_graph: bool = False,
         **kwargs,
     ) -> None:
         """
@@ -624,6 +626,9 @@ class VisionTransformer(nn.Module):
             cpe_max_size: Maximum size for CPE.
             special_args: Special arguments in PretrainedConfig.
             model_config: Model configuration.
+            enable_cuda_graph: Capture the transformer block stack with
+                ``torch.cuda.CUDAGraph`` to remove per-kernel CPU launch
+                overhead. Requires the TRTLLM attention backend.
             **kwargs: Additional keyword arguments, to store unused arguments.
         """
         super().__init__()
@@ -647,6 +652,10 @@ class VisionTransformer(nn.Module):
         self.model_config = model_config
         self.config = model_config.pretrained_config
         self.config.num_key_value_heads = num_heads
+        # Enable CUDA graph capture of the transformer block stack. The
+        # capture/replay path is implemented in ``_cg_blocks_forward`` and
+        # dispatched from ``forward_features`` when this flag is set.
+        self.enable_cuda_graph = enable_cuda_graph
 
         self.num_classes = num_classes
         self.global_pool = global_pool
@@ -1025,14 +1034,30 @@ class RADIOVisionModel(PreTrainedModel):
     def __init__(self,
                  model_config: model_config_lib.ModelConfig,
                  disable_quantization: bool = True,
-                 vision_attn_backend: Optional[str] = "FLASHINFER"):
+                 vision_attn_backend: Optional[str] = "FLASHINFER",
+                 enable_cuda_graph: bool = False):
         """
         Args:
             model_config: Model configuration.
             disable_quantization: Disable quantization for RADIO model.
                 Since the radio model is for vision only, we can disable quantization for it by default.
             vision_attn_backend: Attention backend to use for the vision tower. Defaults to "FLASHINFER".
+            enable_cuda_graph: If True, capture the ViT block stack with
+                ``torch.cuda.CUDAGraph`` to eliminate per-kernel CPU launch
+                overhead. This forces ``vision_attn_backend="TRTLLM"`` because
+                FlashInfer cannot be captured without a KV cache manager.
         """
+        # CUDA graph capture requires the TRTLLM attention backend; FlashInfer
+        # depends on per-call KVCacheManager state that does not survive a
+        # captured graph's stale state.
+        if enable_cuda_graph and vision_attn_backend != "TRTLLM":
+            logger.warning(
+                "RADIOVisionModel: enable_cuda_graph=True requires the TRTLLM "
+                "attention backend; overriding vision_attn_backend=%r to 'TRTLLM'.",
+                vision_attn_backend)
+            vision_attn_backend = "TRTLLM"
+        self.enable_cuda_graph = enable_cuda_graph
+
         config = model_config.pretrained_config
         super().__init__(config)
 
@@ -1080,6 +1105,7 @@ class RADIOVisionModel(PreTrainedModel):
             drop_rate=args.drop,
             special_args=args,
             model_config=self.model_config,
+            enable_cuda_graph=enable_cuda_graph,
         )
         if hasattr(vit_model,
                    'norm') and not getattr(args, 'model_norm', False):
