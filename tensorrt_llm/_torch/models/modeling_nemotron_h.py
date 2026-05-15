@@ -15,7 +15,7 @@
 
 import re
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 
@@ -637,9 +637,51 @@ class NemotronHLayer(DecoderLayer):
 
 class NemotronHModel(DecoderModel):
 
-    def __init__(self, model_config: NemotronHModelConfig):
+    def __init__(
+        self,
+        model_config: "NemotronHModelConfig",
+        enable_cuda_graph_prefill: bool = False,
+        prefill_cuda_graph_token_buckets: Optional[List[int]] = None,
+    ):
+        """NemotronH (Mamba+Attention+MoE hybrid) decoder.
+
+        Args:
+            model_config: Standard TRT-LLM model config.
+            enable_cuda_graph_prefill: If True, capture the per-layer forward
+                pass over ``self.layers[:num_hidden_layers]`` with
+                ``torch.cuda.CUDAGraph`` during prefill so the ~870
+                per-kernel ``cudaLaunchKernel`` calls collapse into one
+                ``cudaGraphLaunch``. This optimization targets the
+                CPU-launch-overhead component of prefill wall time and does
+                not change GPU silicon compute. Gated on
+                ``attn_metadata.num_contexts > 0`` so only prefill batches
+                enter the captured path; decode keeps using the existing
+                ``cuda_graph_runner``.
+            prefill_cuda_graph_token_buckets: Optional list of token-count
+                buckets to capture. Each prefill input is right-padded up
+                to the smallest bucket greater than or equal to its actual
+                token count and dispatched to the matching captured graph;
+                actual ``seq_lens`` is passed through ``attn_metadata`` so
+                kernels only touch real positions. If ``None`` or empty,
+                the captured graph is keyed by exact input shape (good
+                only for production traffic with concentrated shapes).
+        """
         super().__init__(model_config)
         config = self.model_config.pretrained_config
+
+        self.enable_cuda_graph_prefill = enable_cuda_graph_prefill
+        self.prefill_cuda_graph_token_buckets = sorted(
+            prefill_cuda_graph_token_buckets
+        ) if prefill_cuda_graph_token_buckets else None
+        # Per-instance graph cache keyed by ``(token_count, dtype)``. All
+        # entries share a single ``graph_pool_handle`` so captures at
+        # different bucket sizes don't fragment the PyTorch caching
+        # allocator.
+        self._cg_layers_cache: Dict[Tuple[int, str],
+                                    Tuple[torch.cuda.CUDAGraph, torch.Tensor,
+                                          torch.Tensor, torch.Tensor,
+                                          torch.Tensor]] = {}
+        self._cg_layers_pool_handle = None
 
         self.use_custom_cublas_mm = get_sm_version() == 121
 
@@ -764,6 +806,8 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
     def __init__(
         self,
         model_config: NemotronHModelConfig,
+        enable_cuda_graph_prefill: bool = False,
+        prefill_cuda_graph_token_buckets: Optional[List[int]] = None,
     ):
         # rms_norm_eps might be named differently in the config.
         if hasattr(model_config.pretrained_config, "rms_norm_eps"):
@@ -798,7 +842,12 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
             model_config._frozen = True
 
         super().__init__(
-            model=NemotronHModel(model_config),
+            model=NemotronHModel(
+                model_config,
+                enable_cuda_graph_prefill=enable_cuda_graph_prefill,
+                prefill_cuda_graph_token_buckets=
+                prefill_cuda_graph_token_buckets,
+            ),
             model_config=model_config,
         )
         self.model_nextn = 0
