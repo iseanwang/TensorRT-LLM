@@ -18,6 +18,7 @@ from ..speculative.eagle3 import Eagle3ResourceManager
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec
 from ..speculative.utils import get_draft_kv_cache_manager
 from ..utils import make_weak_ref, piecewise_cuda_graph
+from .nova_sm_partition import get_decode_partition  # Nova SM-partition (no-op unless NOVA_SMPART=1)
 from .llm_request import get_draft_token_length
 from .resource_manager import (BaseResourceManager, ResourceManager,
                                ResourceManagerType)
@@ -373,6 +374,9 @@ class CUDAGraphRunner:
         # internal states according to the docs:
         # https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics
         # This also lets us initialize states in the attn_metadata.
+        _nova = get_decode_partition()
+        if _nova is not None:
+            _nova.enter()  # confine decode-graph capture to the decode SM partition
         graph = torch.cuda.CUDAGraph()
         with with_multi_stream(True), piecewise_cuda_graph(False):
             for _ in range(self.WARMUP_STEPS):
@@ -390,6 +394,8 @@ class CUDAGraphRunner:
         self.graphs[key] = graph
         self.graph_outputs[key] = make_weak_ref(output)
         self.memory_pool = graph.pool()
+        if _nova is not None:
+            _nova.exit()
 
     def replay(self, key: KeyType,
                current_inputs: Dict[str, Any]) -> Optional[torch.Tensor]:
@@ -401,6 +407,10 @@ class CUDAGraphRunner:
                 "spec_metadata") is stored_meta["spec_metadata"]
 
         static_tensors = self.shared_static_tensors
+
+        _nova = get_decode_partition()
+        if _nova is not None:
+            _nova.enter()  # confine decode-graph replay to the decode SM partition
 
         input_ids = current_inputs["input_ids"]
         seqlen = input_ids.shape[0]
@@ -422,6 +432,8 @@ class CUDAGraphRunner:
             static_tensors["position_ids"][:, :seqlen].copy_(position_ids)
 
         self.graphs[key].replay()
+        if _nova is not None:
+            _nova.exit()
         output_ref = self.graph_outputs[key]
 
         return output_ref
